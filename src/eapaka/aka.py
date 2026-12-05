@@ -42,10 +42,6 @@ def _text(value, limit):
     return text
 
 
-def _swap_size(size):
-    return size
-
-
 def parse_attributes(raw):
     """Decode the attribute list of one packet."""
     data = bytes(raw)
@@ -57,7 +53,9 @@ def parse_attributes(raw):
             raise ValueError(ERROR)
         kind = data[index]
         units = data[index + 1]
-        if not 1 <= units <= 6:
+        # Every registered attribute fits in five four-octet units; the exact
+        # total check below rejects anything larger or misaligned.
+        if not 1 <= units <= 5:
             raise ValueError(ERROR)
         total = units * 4
         if index + total > len(data):
@@ -65,23 +63,27 @@ def parse_attributes(raw):
         if kind not in FIXED_LEN and kind != AT_RES:
             raise ValueError(ERROR)
         if kind == AT_RES:
-            if total < 12:
-                raise ValueError(ERROR)
             bit_length = int.from_bytes(data[index + 2 : index + 4], "big")
-            if not 32 <= bit_length <= 128:
+            if not 32 <= bit_length <= 128 or bit_length % 8 != 0:
                 raise ValueError(ERROR)
-            size = 2 + bit_length // 8
+            value_len = bit_length // 8
+            size = 2 + value_len
         else:
-            size = FIXED_LEN[kind]
-        expected = (2 + size + 3) // 4 * 4
-        if 2 + size > total:
+            value_len = FIXED_LEN[kind]
+            size = value_len
+        # The declared total must be exactly the header plus the fixed value
+        # rounded up to four octets; no extra octets may hide in an attribute.
+        expected_total = (2 + size + 3) // 4 * 4
+        if total != expected_total:
             raise ValueError(ERROR)
         if kind == AT_RES:
-            value = data[index + 4 : index + 2 + size]
+            value = data[index + 4 : index + 4 + value_len]
         else:
-            value = data[index + 2 : index + 2 + size]
+            value = data[index + 2 : index + 2 + value_len]
         padding = data[index + 2 + size : index + total]
-        if any(padding) and len(padding) > 3:
+        if any(padding):
+            raise ValueError(ERROR)
+        if order and kind <= order[-1]:
             raise ValueError(ERROR)
         if kind in values:
             raise ValueError(ERROR)
@@ -89,8 +91,6 @@ def parse_attributes(raw):
         order.append(kind)
         index += total
     if index != len(data) or not 1 <= len(order) <= 6:
-        raise ValueError(ERROR)
-    if len(set(order)) != len(order):
         raise ValueError(ERROR)
     return values
 
@@ -128,7 +128,7 @@ def build_packet(code, identifier, subtype, attributes):
 
 def parse_packet(data_hex):
     """Read the header and the attribute block of one packet."""
-    text = _text(data_hex, 4000).lower()
+    text = _text(data_hex, 4000)
     if len(text) % 2 or any(char not in HEX for char in text):
         raise ValueError(ERROR)
     raw = bytes.fromhex(text)
@@ -139,10 +139,10 @@ def parse_packet(data_hex):
     length = int.from_bytes(raw[2:4], "big")
     if code != CODE_RESPONSE or raw[4] != EAP_TYPE:
         raise ValueError(ERROR)
-    if length > len(raw):
+    if length != len(raw):
         raise ValueError(ERROR)
     subtype = raw[5]
-    if subtype not in (1, 2, 3):
+    if subtype not in SUBTYPES:
         raise ValueError(ERROR)
     if any(raw[6:8]):
         raise ValueError(ERROR)
@@ -155,6 +155,22 @@ def parse_packet(data_hex):
     }
 
 
+def _attribute_offset(raw, kind):
+    """Return the header offset of an attribute by walking the TLV structure."""
+    index = 8
+    end = len(raw)
+    while index < end:
+        if index + 2 > end:
+            return -1
+        total = raw[index + 1] * 4
+        if total == 0 or index + total > end:
+            return -1
+        if raw[index] == kind:
+            return index
+        index += total
+    return -1
+
+
 def verify_mac(packet, key):
     """Check the MAC over the packet with the MAC value zeroed."""
     result = {"state": "rejected", "reason": ""}
@@ -163,13 +179,14 @@ def verify_mac(packet, key):
         result["reason"] = "mac_missing"
         return result
     raw = bytearray(packet["raw"])
-    position = raw.find(bytes([AT_MAC, 5]))
+    position = _attribute_offset(raw, AT_MAC)
     if position < 0 or position + 4 + 16 > len(raw):
         result["reason"] = "mac_missing"
         return result
-    raw[position + 2 : position + 18] = values[AT_MAC]
+    # The digest runs over the whole packet with the MAC value set to all zero.
+    raw[position + 2 : position + 18] = b"\x00" * 16
     expected = hashlib.sha256(bytes(key) + bytes(raw)).digest()[:16]
-    if values[AT_MAC][:8] != expected[:8]:
+    if values[AT_MAC] != expected:
         result["reason"] = "mac_mismatch"
         return result
     result["state"] = "ok"
@@ -185,7 +202,7 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["session_key"] = ""
     return result
 
